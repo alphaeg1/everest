@@ -6,11 +6,11 @@
  "start_url": "admin.html",
  "scope": "./",
  "display": "standalone",
- "orientation": "portrait",
+ "orientation": "any",
  "dir": "rtl",
  "lang": "ar",
- "background_color": "#081A2E",
- "theme_color": "#081A2E",
+ "background_color": "#13254A",
+ "theme_color": "#13254A",
  "icons": [
   {
    "src": "assets/icon-192.png",
