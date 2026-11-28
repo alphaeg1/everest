@@ -1,5 +1,5 @@
-/* EVEREST — باك إند محلي (أوفلاين) — نفس منطق السيرفر بس في المتصفح (localStorage).
-   للتجربة بدون أي سيرفر. حساب المدير: admin / 12345  */
+/* EVEREST — منطق السيستم في المتصفح + تزامن لحظي مع Firebase (لو EVEREST_FIREBASE متظبط في config.js).
+   من غيره: نسخة تجربة محلية على نفس الجهاز. */
 (function () {
   var DBK = 'everest_db', TKK = 'everest_tokens';
   var RETURN_FEE_PCT = 50;
@@ -19,11 +19,12 @@
   function mask(name) { name = String(name || ''); var p = name.split(' '); return p[0] + (p[1] ? ' ' + p[1].charAt(0) + '.' : ''); }
 
   // ---------- storage ----------
+  var CLOUD = !!(window.EVEREST_FIREBASE && window.EVEREST_FIREBASE.apiKey);
   function load() { try { return JSON.parse(localStorage.getItem(DBK)) || null; } catch (e) { return null; } }
-  function save(db) { try { localStorage.setItem(DBK, JSON.stringify(db)); } catch (e) {} }
-  var DB = load() || seed();
+  function save(db) { if (CLOUD) return; try { localStorage.setItem(DBK, JSON.stringify(db)); } catch (e) {} }
+  var DB = CLOUD ? { Users: [], Merchants: [], Shipments: [], History: [], Ledger: [], Rates: [] } : (load() || seed());
   function rows(n) { return (DB[n] || []).map(function (o) { var c = {}; for (var k in o) c[k] = o[k]; return c; }); }
-  function append(n, o) { (DB[n] = DB[n] || []).push(o); save(DB); }
+  function append(n, o) { if (n === 'History' && !o._k) o._k = Date.now().toString(36) + Math.random().toString(36).slice(2, 7); (DB[n] = DB[n] || []).push(o); save(DB); }
   function update(n, key, val, patch) { var a = DB[n] || [], ok = false; for (var i = 0; i < a.length; i++) if (String(a[i][key]) === String(val)) { for (var k in patch) a[i][k] = patch[k]; ok = true; break; } if (ok) save(DB); return ok; }
   function find(list, key, val) { for (var i = 0; i < list.length; i++) if (String(list[i][key]) === String(val)) return list[i]; return null; }
 
@@ -90,7 +91,173 @@
       return { ok: true, data: fn(u, b) };
     } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
   }
-  window.LocalBackend = { call: function (body) { return Promise.resolve(handle(body)); }, reset: function () { localStorage.removeItem(DBK); localStorage.removeItem(TKK); DB = seed(); } };
+  if (!CLOUD) window.LocalBackend = { call: function (body) { return Promise.resolve(handle(body)); }, reset: function () { localStorage.removeItem(DBK); localStorage.removeItem(TKK); DB = seed(); } };
+  // =====================================================================
+  // ---------- CLOUD (Firebase) — كل الأجهزة على نفس البيانات لحظيًا ----------
+  // =====================================================================
+  if (CLOUD) (function () {
+    var FB = window.EVEREST_FIREBASE, KEY = FB.apiKey, URL = String(FB.databaseURL).replace(/\/$/, '');
+    var DOMAIN = FB.emailDomain || 'everest-ship.app', SK = 'everest_fb';
+    var COLLS = ['Users', 'Merchants', 'Shipments', 'History', 'Ledger'];
+    var SORT = { Users: 'created', Merchants: 'created', Shipments: 'created', History: 'ts', Ledger: 'ts' };
+    var RAW = null, SNAP = {}, loaded = false, es = null, queue = Promise.resolve();
+
+    function canon(v) { if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']'; if (v && typeof v === 'object') return '{' + Object.keys(v).sort().filter(function (k) { return v[k] !== null && v[k] !== undefined; }).map(function (k) { return JSON.stringify(k) + ':' + canon(v[k]); }).join(',') + '}'; return JSON.stringify(v); }
+    function keyOf(n, o) { return n === 'Shipments' ? o.code : n === 'History' ? o._k : o.id; }
+    function clean(n, o) { var c = {}; for (var k in o) if (!(n === 'Users' && (k === 'salt' || k === 'hash'))) c[k] = o[k]; return c; }
+    function sess() { try { return JSON.parse(localStorage.getItem(SK)) || null; } catch (e) { return null; } }
+    function setSess(s) { if (s) localStorage.setItem(SK, JSON.stringify(s)); else localStorage.removeItem(SK); }
+    async function sha(t) { var b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(t))); return Array.prototype.map.call(new Uint8Array(b), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('').slice(0, 32); }
+    function uname(u) { return String(u || '').toLowerCase().trim(); }
+    function email(h, v) { return 'u' + h + 'v' + v + '@' + DOMAIN; }
+    function fbErr(m) { m = String(m || ''); if (/INVALID|NOT_FOUND|PASSWORD|CREDENTIAL/.test(m)) return 'اسم المستخدم أو الباسورد غلط'; if (/TOO_MANY/.test(m)) return 'محاولات كتير، استنى شوية وجرّب تاني'; if (/WEAK/.test(m)) return 'الباسورد لازم 6 حروف على الأقل'; if (/DISABLED/.test(m)) return 'الحساب موقوف'; return m || 'حصلت مشكلة، جرّب تاني'; }
+
+    // ----- Firebase Auth (REST) -----
+    async function idt(path, body) { var r = await fetch('https://identitytoolkit.googleapis.com/v1/accounts:' + path + '?key=' + KEY, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }); var j = await r.json(); if (!r.ok) throw new Error(fbErr(j.error && j.error.message)); return j; }
+    function toSess(j, extra) { var s = { idToken: j.idToken || j.id_token, refreshToken: j.refreshToken || j.refresh_token, uid: j.localId || j.user_id, exp: Date.now() + (Number(j.expiresIn || j.expires_in || 3600) - 120) * 1000 }; for (var k in extra || {}) s[k] = extra[k]; return s; }
+    async function token() {
+      var s = sess(); if (!s) throw new Error('انتهت الجلسة، سجّل دخول تاني');
+      if (Date.now() < s.exp) return s.idToken;
+      var r = await fetch('https://securetoken.googleapis.com/v1/token?key=' + KEY, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'grant_type=refresh_token&refresh_token=' + encodeURIComponent(s.refreshToken) });
+      var j = await r.json(); if (!r.ok) { setSess(null); throw new Error('انتهت الجلسة، سجّل دخول تاني'); }
+      var n = toSess(j, { h: s.h, v: s.v }); setSess(n); return n.idToken;
+    }
+
+    // ----- Realtime Database (REST) -----
+    async function rget(path, auth) { var u = URL + '/' + path + '.json' + (auth ? '?auth=' + await token() : ''); var r = await fetch(u); if (!r.ok) throw new Error(r.status === 401 ? 'الحساب ده مش مسموحله يدخل السيستم' : 'مش قادرين نوصل للسيرفر'); return r.json(); }
+    async function rpatch(obj) { if (!Object.keys(obj).length) return; var r = await fetch(URL + '/.json?auth=' + await token(), { method: 'PATCH', body: JSON.stringify(obj) }); if (!r.ok) throw new Error('البيانات ماتحفظتش على السيرفر، جرّب تاني'); }
+
+    function rebuild() {
+      var t = RAW || {}; SNAP = {};
+      COLLS.forEach(function (n) {
+        var o = t[n] || {}, arr = []; SNAP[n] = {};
+        for (var k in o) { if (!o[k]) continue; var r = o[k]; delete r._k; SNAP[n][k] = canon(r); if (n === 'History') r._k = k; arr.push(r); }
+        var f = SORT[n]; arr.sort(function (a, b) { return String(a[f] || '') < String(b[f] || '') ? -1 : String(a[f] || '') > String(b[f] || '') ? 1 : 0; });
+        DB[n] = arr;
+      });
+      DB.Rates = Array.isArray(t.Rates) ? t.Rates.filter(Boolean) : (t.Rates ? Object.keys(t.Rates).map(function (k) { return t.Rates[k]; }) : []);
+      SNAP.Rates = canon(DB.Rates);
+    }
+    function setAt(path, data) { // apply a stream event to RAW
+      var parts = path.split('/').filter(Boolean); if (!parts.length) { RAW = data || {}; return; }
+      var o = RAW = RAW || {}; for (var i = 0; i < parts.length - 1; i++) { if (!o[parts[i]] || typeof o[parts[i]] !== 'object') o[parts[i]] = {}; o = o[parts[i]]; }
+      if (data === null) delete o[parts[parts.length - 1]]; else o[parts[parts.length - 1]] = data;
+    }
+    function listen() {
+      if (es || typeof EventSource === 'undefined') return;
+      token().then(function (t) {
+        es = new EventSource(URL + '/db.json?auth=' + t);
+        function on(kind) { return function (e) { try { var m = JSON.parse(e.data); if (kind === 'put') setAt(m.path, m.data); else for (var k in m.data) setAt(m.path.replace(/\/$/, '') + '/' + k, m.data[k]); rebuild(); loaded = true; window.dispatchEvent(new Event('everest-sync')); } catch (x) {} }; }
+        es.addEventListener('put', on('put')); es.addEventListener('patch', on('patch'));
+        function restart() { if (es) es.close(); es = null; loaded = false; setTimeout(function () { if (sess()) listen(); }, 3000); }
+        es.addEventListener('auth_revoked', restart); es.addEventListener('cancel', restart); es.onerror = function () { if (es && es.readyState === 2) restart(); };
+      }).catch(function () {});
+    }
+    async function ready() { if (!loaded) { RAW = (await rget('db', true)) || {}; rebuild(); loaded = true; } listen(); }
+
+    // ----- public tracking tree (masked info only) -----
+    function pubPatch(codes, oldPhones, patch) {
+      return Promise.all(Object.keys(codes).map(async function (c) {
+        var s = find(DB.Shipments, 'code', c);
+        if (!s) { patch['public/s/' + c] = null; return; }
+        var tr = track(c); patch['public/s/' + c] = JSON.parse(JSON.stringify(tr));
+        var nk = phoneKey(s.receiverPhone), ok = oldPhones[c];
+        if (ok && ok !== nk) patch['public/p/' + await sha(ok) + '/' + c] = null;
+        if (nk) patch['public/p/' + await sha(nk) + '/' + c] = true;
+      }));
+    }
+    // diff DB against last synced snapshot → one atomic PATCH
+    async function push(extra) {
+      var patch = extra || {}, codes = {}, oldPhones = {};
+      COLLS.forEach(function (n) {
+        var seen = {};
+        (DB[n] || []).forEach(function (o) {
+          var k = keyOf(n, o); if (!k) return; seen[k] = 1; var c = clean(n, o); delete c._k; var j = canon(c);
+          var prev = SNAP[n] && SNAP[n][k];
+          if (prev !== j) { var val = JSON.parse(j); patch['db/' + n + '/' + k] = val; if (n === 'Shipments') { codes[k] = 1; if (prev) oldPhones[k] = phoneKey(JSON.parse(prev).receiverPhone); } if (n === 'History') codes[o.code] = 1; }
+        });
+        for (var k in (SNAP[n] || {})) if (!seen[k]) { patch['db/' + n + '/' + k] = null; if (n === 'Shipments') codes[k] = 1; }
+      });
+      if (canon(DB.Rates) !== SNAP.Rates) { patch['db/Rates'] = DB.Rates; patch['public/rates'] = DB.Rates; }
+      await pubPatch(codes, oldPhones, patch);
+      await rpatch(patch);
+      // mirror into RAW so the snapshot matches what's on the server
+      for (var p in patch) if (p.indexOf('db/') === 0) setAt(p.slice(3), patch[p]);
+      rebuild();
+    }
+
+    // ----- special actions -----
+    async function cloudLogin(b) {
+      var un = uname(b.username), h = await sha(un), v = await rget('logins/' + h);
+      if (!v) throw new Error('اسم المستخدم أو الباسورد غلط');
+      var j = await idt('signInWithPassword', { email: email(h, v), password: String(b.password || ''), returnSecureToken: true });
+      setSess(toSess(j, { h: h, v: v })); loaded = false; if (es) { es.close(); es = null; }
+      var link = await rget('uids/' + j.localId, true).catch(function () { return null; });
+      if (!link) { setSess(null); throw new Error('الحساب موقوف'); }
+      await ready();
+      var u = find(DB.Users, 'id', link.id); if (!u || !truthy(u.active)) { setSess(null); throw new Error('الحساب موقوف'); }
+      var t = uid() + uid(); setToken(t, u.id); var p = pub(u); p.rates = rows('Rates'); return { token: t, user: p };
+    }
+    async function newAccount(un, password) { var h = await sha(un), cur = Number(await rget('logins/' + h)) || 0, v = cur + 1; var j = await idt('signUp', { email: email(h, v), password: String(password), returnSecureToken: true }); return { h: h, v: v, uid: j.localId }; }
+    async function changePassword(u, b) {
+      if (!b.password || String(b.password).length < 6) throw new Error('الباسورد لازم 6 حروف على الأقل');
+      var s = sess(); var j = await idt('signInWithPassword', { email: email(s.h, s.v), password: String(b.old || ''), returnSecureToken: true }).catch(function () { throw new Error('الباسورد القديم غلط'); });
+      var n = await idt('update', { idToken: j.idToken, password: String(b.password), returnSecureToken: true });
+      setSess(toSess(n, { h: s.h, v: s.v })); return true;
+    }
+    async function saveUser(u, b) {
+      var d = b.data || {}, before = d.id ? JSON.parse(JSON.stringify(find(DB.Users, 'id', d.id))) : null;
+      var res = handle(b); if (!res.ok) return res;           // same validation as before
+      var me = sess(), extra = {}, acc = null;
+      var x = d.id ? find(DB.Users, 'id', d.id) : find(DB.Users, 'username', uname(d.username));
+      try {
+        if (!d.id || d.password) {                            // new user, or admin reset his password
+          acc = await newAccount(x.username, d.password);
+          if (x.fbUid) extra['uids/' + x.fbUid] = null;
+          x.fbUid = acc.uid; extra['logins/' + acc.h] = acc.v;
+        }
+        if (x.fbUid) extra['uids/' + x.fbUid] = truthy(x.active) ? { id: x.id, role: x.role } : null;
+        await push(extra);
+        if (acc && d.id === u.id) { var j = await idt('signInWithPassword', { email: email(acc.h, acc.v), password: String(d.password), returnSecureToken: true }); setSess(toSess(j, { h: acc.h, v: acc.v })); }
+      } catch (e) {
+        if (!d.id) DB.Users = DB.Users.filter(function (o) { return o.id !== x.id; }); else if (before) { for (var i = 0; i < DB.Users.length; i++) if (DB.Users[i].id === before.id) DB.Users[i] = before; }
+        if (me) setSess(me); throw e;
+      }
+      return res;
+    }
+
+    var READONLY = { me: 1, dashboard: 1, listShipments: 1, getShipment: 1, myShipments: 1, listMerchants: 1, listUsers: 1, accounting: 1, report: 1 };
+    async function call(b) {
+      var a = b.action;
+      try {
+        if (a === 'track') {
+          var q = String(b.code || b.q || '').trim(); if (!q) throw new Error('اكتب رقم موبايلك أو كود الشحنة');
+          var codes;
+          if (/^ev/i.test(q)) codes = [norm(q)];
+          else { var k = phoneKey(q); if (k.length < 9) throw new Error('اكتب رقم الموبايل كامل'); codes = Object.keys((await rget('public/p/' + await sha(k))) || {}); if (!codes.length) throw new Error('مفيش شحنات على الرقم ده'); }
+          var items = (await Promise.all(codes.slice(-20).map(function (c) { return rget('public/s/' + c); }))).filter(Boolean);
+          if (!items.length) throw new Error(codes.length > 1 ? 'مفيش شحنات على الرقم ده' : 'مفيش شحنة بالكود ده');
+          items.sort(function (x, y) { return String(y.created) < String(x.created) ? -1 : 1; });
+          return { ok: true, data: { items: items } };
+        }
+        if (a === 'rates') return { ok: true, data: (await rget('public/rates')) || [] };
+        if (a === 'login') return { ok: true, data: await cloudLogin(b) };
+        await ready();
+        var u = auth(b.token);
+        if (a === 'logout') { delToken(b.token); setSess(null); if (es) { es.close(); es = null; } loaded = false; return { ok: true, data: true }; }
+        if (a === 'changePassword') return { ok: true, data: await changePassword(u, b) };
+        if (a === 'saveUser') return await saveUser(u, b);
+        var res = handle(b);
+        if (!READONLY[a]) { try { await push(); } catch (e) { RAW && rebuild(); return { ok: false, error: e.message }; } }
+        return res;
+      } catch (err) { return { ok: false, error: String(err && err.message || err) === 'Failed to fetch' ? 'مفيش إنترنت أو السيرفر مش متاح، جرّب تاني' : String(err && err.message || err) }; }
+    }
+    window.LocalBackend = {
+      call: function (body) { var p = queue.then(function () { return call(body); }); queue = p.catch(function () {}); return p; },
+      cloud: true
+    };
+    if (sess()) ready().catch(function () {});
+  })();
 
   // ---------- seed (demo data) ----------
   function seed() {

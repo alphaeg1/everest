@@ -64,6 +64,7 @@ button:disabled{opacity:.6}
   <p class="help">محتاج مساعدة؟ <a id="wa" target="_blank" rel="noopener">كلّمنا على واتساب</a></p>
 </div>
 <script src="config.js"></script>
+<script src="local.js"></script>
 <script>
 const API_URL = window.WASSALY_API || "";        // من ملف config.js
 const WHATSAPP = window.WASSALY_WHATSAPP || "";  // من ملف config.js
@@ -87,8 +88,9 @@ async function track(q) {
   const r = document.getElementById("r"), b = document.getElementById("b");
   b.disabled = true; r.innerHTML = "";
   try {
-    if (!API_URL) throw new Error("السيستم لسه مش متوصل");
-    const res = await fetch(API_URL + "?action=track&q=" + encodeURIComponent(q)).then(x => x.json());
+    let res;
+    if (window.LocalBackend) res = await window.LocalBackend.call({ action: "track", q });
+    else { if (!API_URL) throw new Error("السيستم لسه مش متوصل"); res = await fetch(API_URL + "?action=track&q=" + encodeURIComponent(q)).then(x => x.json()); }
     if (!res.ok) throw new Error(res.error);
     const items = res.data.items;
     r.innerHTML = (items.length > 1 ? `<p class="sub" style="margin:0 0 12px">لقينا ${items.length} شحنات على رقمك</p>` : "") + items.map(card).join('<div style="height:14px"></div>');
